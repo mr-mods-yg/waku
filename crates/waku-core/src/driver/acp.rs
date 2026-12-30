@@ -73,6 +73,10 @@ struct AcpLaunch {
 
 fn launch_for(provider: ProviderKind, reasoning_effort: Option<&str>) -> anyhow::Result<AcpLaunch> {
     match provider {
+        ProviderKind::Antigravity => Ok(AcpLaunch {
+            args: vec!["acp".into()],
+            env: vec![("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into())],
+        }),
         ProviderKind::Cursor => Ok(AcpLaunch {
             args: vec!["acp".into()],
             env: Vec::new(),
@@ -198,7 +202,7 @@ impl AcpDriver {
 
         Ok(Self {
             commands,
-            supports_steer: provider != ProviderKind::Fx,
+            supports_steer: !matches!(provider, ProviderKind::Fx | ProviderKind::Antigravity),
             mode,
             computer_use,
         })
@@ -356,7 +360,11 @@ async fn run_sdk_connection(
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts::default()));
     let title_refresh = super::title_refresh::NativeTitleRefresh::default();
-    let auto_approve = mode != RuntimeMode::Ask;
+    let auto_approve = if provider == ProviderKind::Antigravity {
+        matches!(mode, RuntimeMode::Auto | RuntimeMode::FullAccess)
+    } else {
+        mode != RuntimeMode::Ask
+    };
 
     Client
         .builder()
@@ -499,6 +507,7 @@ async fn run_sdk_connection(
                 .await?;
             let (session_id, modes, config_options) = establish_session(
                 &connection,
+                provider,
                 &initialize,
                 resume_session_id.as_deref(),
                 &cwd,
@@ -674,6 +683,7 @@ async fn run_sdk_connection(
 
 async fn establish_session(
     connection: &ConnectionTo<Agent>,
+    provider: ProviderKind,
     initialize: &InitializeResponse,
     resume_session_id: Option<&str>,
     cwd: &Path,
@@ -684,6 +694,23 @@ async fn establish_session(
     Option<Vec<SessionConfigOption>>,
 )> {
     if let Some(existing) = resume_session_id {
+        if provider == ProviderKind::Antigravity
+            && initialize
+                .agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some()
+        {
+            let response = connection
+                .send_request(ResumeSessionRequest::new(existing.to_owned(), cwd))
+                .block_task()
+                .await?;
+            return Ok((
+                SessionId::new(existing.to_owned()),
+                response.modes,
+                response.config_options,
+            ));
+        }
         if initialize
             .agent_capabilities
             .session_capabilities
@@ -731,7 +758,19 @@ fn desired_access_mode(
     mode: RuntimeMode,
 ) -> Option<SessionModeId> {
     let modes = modes?;
-    let desired = if provider == ProviderKind::Fx {
+    let desired = if provider == ProviderKind::Antigravity {
+        let desired = if mode == RuntimeMode::AutoAcceptEdits {
+            "accept-edits"
+        } else {
+            "default"
+        };
+        modes
+            .available_modes
+            .iter()
+            .find(|entry| entry.id.to_string() == desired)?
+            .id
+            .clone()
+    } else if provider == ProviderKind::Fx {
         let desired = if mode == RuntimeMode::Ask {
             "ask"
         } else {
@@ -1141,6 +1180,53 @@ async fn apply_model(
     let Some(model) = model else {
         return;
     };
+    if provider == ProviderKind::Antigravity {
+        let Some(options) = config_options else {
+            return;
+        };
+        let Some(option) = find_config_option(options, SessionConfigOptionCategory::Model) else {
+            return;
+        };
+        match connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                option.id.clone(),
+                model,
+            ))
+            .block_task()
+            .await
+        {
+            Ok(response) => {
+                if let Some(effort) = reasoning_effort
+                    && let Some(option) = response
+                        .config_options
+                        .iter()
+                        .find(|option| option.id.to_string() == "thought_level")
+                    && session_config_select_values(option).contains(&effort)
+                    && let Err(error) = connection
+                        .send_request(SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            option.id.clone(),
+                            effort,
+                        ))
+                        .block_task()
+                        .await
+                {
+                    let _ = events.send(DriverEvent::Error(tr!(
+                        "errors.select_model",
+                        error = error
+                    )));
+                }
+            }
+            Err(error) => {
+                let _ = events.send(DriverEvent::Error(tr!(
+                    "errors.select_model",
+                    error = error
+                )));
+            }
+        }
+        return;
+    }
     let cursor_model_option = (provider == ProviderKind::Cursor)
         .then_some(config_options)
         .flatten()
@@ -1323,9 +1409,16 @@ fn send_prompt(
         if settle_prompt_request(&callback_requests, &callback_request_id) {
             // Only an empty turn pays for this lookup, so a healthy turn never
             // waits on Kimi's records.
+            let produced_content = stream_state.lock().produced_content;
             let native_failure = wire_offset
-                .filter(|_| !stream_state.lock().produced_content)
-                .and_then(|offset| crate::kimi_session::turn_failure(&native_session_id, offset));
+                .filter(|_| !produced_content)
+                .and_then(|offset| crate::kimi_session::turn_failure(&native_session_id, offset))
+                .or_else(|| {
+                    (provider == ProviderKind::Antigravity
+                        && !produced_content
+                        && matches!(&result, Ok(response) if response.stop_reason == StopReason::EndTurn))
+                    .then(|| "Antigravity returned an empty response.".to_owned())
+                });
             let success = finish_prompt(result, native_failure, &callback_events);
             if provider == ProviderKind::Grok && success {
                 start_grok_title_refresh(
@@ -1732,7 +1825,13 @@ fn handle_permission_request(
         })
         .collect::<Vec<_>>();
 
-    if auto_approve {
+    if auto_approve
+        && !request
+            .tool_call
+            .tool_call_id
+            .to_string()
+            .starts_with("interaction_")
+    {
         let choice = request
             .options
             .iter()
@@ -2666,6 +2765,67 @@ mod tests {
             }
         }
         assert_eq!(finished, Some(true));
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated agy"]
+    fn antigravity_finishes_a_real_turn() {
+        let binary = crate::command_env::find_executable("agy").expect("agy is not installed");
+        let models = crate::model_catalog::discover_catalog(ProviderKind::Antigravity, &binary).0;
+        let model = models
+            .iter()
+            .find(|model| model.is_default)
+            .or_else(|| models.first())
+            .expect("Antigravity should advertise models");
+        let mut cursor = None;
+        for prompt in [
+            "Reply exactly OK. Do not use tools.",
+            "Repeat your previous answer exactly. Do not use tools.",
+        ] {
+            let (events, event_rx) = crate::driver::test_event_channel();
+            let driver = AcpDriver::start(
+                ProviderKind::Antigravity,
+                DriverStartOptions {
+                    binary: binary.clone(),
+                    cwd: std::env::temp_dir(),
+                    mode: RuntimeMode::Ask,
+                    model: Some(model.id.clone()),
+                    reasoning_effort: model.default_reasoning_effort.clone(),
+                    service_tier: None,
+                    context_window: None,
+                    agent_preset: None,
+                    computer_use_enabled: false,
+                    provider_cursor: cursor.clone(),
+                },
+                events,
+            )
+            .expect("the ACP session should open");
+            driver.prompt(prompt.into());
+            let mut text = String::new();
+            loop {
+                match event_rx
+                    .recv_timeout(Duration::from_secs(120))
+                    .expect("agent response timed out")
+                {
+                    DriverEvent::Connected {
+                        provider_cursor: Some(connected),
+                    } => {
+                        if let Some(previous) = &cursor {
+                            assert_eq!(previous, &connected, "resume changed the session");
+                        }
+                        cursor = Some(connected);
+                    }
+                    DriverEvent::TextDelta(delta) => text.push_str(&delta),
+                    DriverEvent::TurnFinished { success, .. } => {
+                        assert!(success, "turn failed");
+                        assert!(text.contains("OK"), "unexpected answer: {text}");
+                        break;
+                    }
+                    DriverEvent::Error(error) => panic!("the agent reported: {error}"),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Covers Cursor's provider-private parameterized picker with a model id

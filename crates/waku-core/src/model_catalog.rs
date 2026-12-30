@@ -86,7 +86,7 @@ pub fn fallback_models(provider: ProviderKind) -> Vec<ProviderModel> {
         // Fx resolves its catalog through the user's active Gateway or
         // subscription login. An invented fallback could expose an unusable
         // route, so discovery is authoritative.
-        ProviderKind::Fx => Vec::new(),
+        ProviderKind::Antigravity | ProviderKind::Fx => Vec::new(),
         // Discovery through the adopted background service is authoritative;
         // a fabricated catalog would offer models the server rejects.
         ProviderKind::OpenCode => Vec::new(),
@@ -129,6 +129,7 @@ pub fn discover_catalog(
         // Amp exposes stable agent modes rather than a model inventory. Keep
         // the picker aligned with the modes advertised by the current CLI.
         ProviderKind::Amp => (Vec::new(), None),
+        ProviderKind::Antigravity => (discover_antigravity_models(binary), None),
         ProviderKind::Codex => (discover_codex_models(binary), None),
         ProviderKind::Claude => (discover_claude_models(binary), None),
         ProviderKind::Cursor => (discover_cursor_models(binary), None),
@@ -309,6 +310,102 @@ fn claude_release_label(label: &str, description: Option<&str>) -> String {
         Some(release) => format!("{family} {release} {qualifier}"),
         None => label.to_owned(),
     }
+}
+
+fn discover_antigravity_models(binary: &Path) -> Vec<ProviderModel> {
+    let Ok(cwd) = crate::acp_session::catalog_working_directory() else {
+        return Vec::new();
+    };
+    let Ok(agent) = crate::driver::catalog_agent(ProviderKind::Antigravity, binary, &cwd) else {
+        return Vec::new();
+    };
+    let request = Client.builder().name("waku-model-discovery").connect_with(
+        agent,
+        async move |connection: ConnectionTo<Agent>| {
+            connection
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(ClientCapabilities::new().terminal(false))
+                        .client_info(Implementation::new("waku", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            let request =
+                UntypedMessage::new("session/new", json!({"cwd": cwd, "mcpServers": []}))?;
+            connection.send_request(request).block_task().await
+        },
+    );
+    let response = smol::block_on(smol::future::race(
+        async move { request.await.map_err(|_| ()) },
+        async move {
+            smol::Timer::after(CURSOR_ACP_DISCOVERY_TIMEOUT).await;
+            Err(())
+        },
+    ));
+    response
+        .ok()
+        .map(|value| parse_antigravity_models(&value))
+        .unwrap_or_default()
+}
+
+fn parse_antigravity_models(value: &Value) -> Vec<ProviderModel> {
+    let Some(options) = value.get("configOptions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(model_config) = options
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some("model"))
+    else {
+        return Vec::new();
+    };
+    let selected = model_config.get("currentValue").and_then(Value::as_str);
+    let thinking = options
+        .iter()
+        .find(|item| item.get("category").and_then(Value::as_str) == Some("thought_level"));
+    let efforts = thinking
+        .and_then(|item| item.get("options"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            item.get("options")
+                .and_then(Value::as_array)
+                .map_or_else(|| vec![item], |group| group.iter().collect())
+        })
+        .filter_map(|item| {
+            Some(ProviderModelOption::new(
+                item.get("value")?.as_str()?,
+                item.get("name")?.as_str()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let default_effort = thinking
+        .and_then(|item| item.get("currentValue"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    model_config
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            item.get("options")
+                .and_then(Value::as_array)
+                .map_or_else(|| vec![item], |group| group.iter().collect())
+        })
+        .filter_map(|item| {
+            let id = item.get("value")?.as_str()?;
+            let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+            let mut model = ProviderModel::new(id, name);
+            if selected == Some(id) {
+                model = model.default();
+            }
+            if !efforts.is_empty() {
+                model = model.reasoning(efforts.clone(), default_effort);
+            }
+            Some(model)
+        })
+        .collect()
 }
 
 fn discover_cursor_models(binary: &Path) -> Vec<ProviderModel> {
@@ -1589,6 +1686,18 @@ fn deduplicate(models: Vec<ProviderModel>) -> Vec<ProviderModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_catalog_uses_session_configuration() {
+        let models = parse_antigravity_models(&json!({"configOptions": [
+            {"id":"model", "currentValue":"gemini-a", "options":[{"value":"gemini-a", "name":"Gemini A"}, {"value":"gemini-b", "name":"Gemini B"}]},
+            {"id":"thought_level", "category":"thought_level", "currentValue":"high", "options":[{"value":"low", "name":"Low"}, {"value":"high", "name":"High"}]}
+        ]}));
+        assert_eq!(models.len(), 2);
+        assert!(models[0].is_default);
+        assert_eq!(models[0].reasoning_efforts.len(), 2);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+    }
 
     #[cfg(unix)]
     fn write_fake_model_cli(name: &str, contents: &str) -> PathBuf {

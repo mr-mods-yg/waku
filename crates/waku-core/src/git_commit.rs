@@ -86,6 +86,9 @@ pub fn generate_message(
     include_unstaged: bool,
     invocation: &AgentInvocation,
 ) -> anyhow::Result<String> {
+    if invocation.provider == ProviderKind::Antigravity {
+        bail!("Antigravity does not support commit message generation in Waku yet");
+    }
     let prompt = commit_prompt(cwd, include_unstaged)?;
     let amp_settings = if invocation.provider == ProviderKind::Amp {
         let path = std::env::temp_dir().join(format!("waku-amp-commit-{}.json", Uuid::new_v4()));
@@ -219,6 +222,7 @@ fn agent_arguments(
         args.push(OsString::from(value));
     }
     match provider {
+        ProviderKind::Antigravity => {}
         ProviderKind::Amp => {
             push(&mut args, "--execute");
             push(&mut args, "--no-color");
@@ -734,6 +738,9 @@ mod tests {
     fn every_provider_uses_a_noninteractive_generation_mode() {
         let prompt = "Generate subject";
         for provider in ProviderKind::ALL {
+            if provider == ProviderKind::Antigravity {
+                continue;
+            }
             let args = agent_arguments(
                 provider,
                 Some("model"),
@@ -743,6 +750,7 @@ mod tests {
             );
             assert!(has(&args, prompt));
             match provider {
+                ProviderKind::Antigravity => unreachable!(),
                 ProviderKind::Amp => {
                     assert!(has(&args, "--execute"));
                     assert!(has_pair(&args, "--settings-file", "/tmp/amp.json"));

@@ -326,6 +326,7 @@ function fileTypeIconName(path: string): FileTypeIconName {
 
 const PROVIDER_ICONS: Record<ProviderKind, string> = {
   amp: 'i-waku-provider-amp',
+  antigravity: 'i-waku-provider-antigravity',
   claude: 'i-waku-provider-claude',
   codex: 'i-waku-provider-openai',
   cursor: 'i-waku-provider-cursor',
@@ -344,6 +345,7 @@ export const PROVIDERS: Array<{
   shortName: string
   command: string
 }> = [
+  { id: 'antigravity', name: 'Antigravity', shortName: 'Antigravity', command: 'agy' },
   { id: 'amp', name: 'Amp', shortName: 'Amp', command: 'amp' },
   { id: 'claude', name: 'Claude Code', shortName: 'Claude', command: 'claude' },
   { id: 'codex', name: 'Codex CLI', shortName: 'Codex', command: 'codex' },
@@ -358,7 +360,7 @@ export const PROVIDERS: Array<{
 ]
 
 export function providerMeta(provider: ProviderKind) {
-  return PROVIDERS.find((candidate) => candidate.id === provider) ?? PROVIDERS[2]!
+  return PROVIDERS.find((candidate) => candidate.id === provider) ?? PROVIDERS.find((candidate) => candidate.id === 'codex')!
 }
 
 export function ProviderIcon({
