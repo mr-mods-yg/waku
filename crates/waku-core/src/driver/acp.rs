@@ -219,9 +219,6 @@ fn sdk_agent(
     let binary = binary
         .to_str()
         .ok_or_else(|| anyhow!("the ACP executable path is not valid UTF-8"))?;
-    let cwd = cwd
-        .to_str()
-        .ok_or_else(|| anyhow!("the ACP working directory is not valid UTF-8"))?;
     let (computer_args, computer_env) =
         super::support::grok_computer_use_launch_configuration(computer_use);
     launch.args.extend(computer_args);
@@ -237,14 +234,17 @@ fn sdk_agent(
     environment.append(&mut launch.env);
     environment.extend(computer_env);
 
-    // `AcpAgentConfig` deliberately contains only argv and environment. macOS
-    // `env -C` supplies the session cwd without a shell, preserving exact
-    // argument boundaries and the SDK's process-group lifecycle management.
-    let mut args = vec!["-C".to_owned(), cwd.to_owned(), binary.to_owned()];
-    args.extend(launch.args);
-    let config = AcpAgentConfig::new("/usr/bin/env")
-        .args(args)
-        .envs(environment);
+    // Windows launches the executable directly. ACP session requests carry
+    // the workspace cwd. On Unix also set the process cwd with env -C.
+    let config = if cfg!(windows) {
+        AcpAgentConfig::new(binary)
+    } else {
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| anyhow!("the ACP working directory is not valid UTF-8"))?;
+        AcpAgentConfig::new("/usr/bin/env").args(["-C", cwd, binary])
+    };
+    let config = config.args(launch.args).envs(environment);
     Ok(AcpAgent::new(config).with_debug(move |line, direction| {
         if direction != LineDirection::Stderr || line.trim().is_empty() {
             return;
